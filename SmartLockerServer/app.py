@@ -8,24 +8,33 @@ app = Flask(__name__)
 
 # قاعدة بيانات مؤقتة لإدارة الصندوقين بالوقت الفعلي
 boxes_db = {
-    "box_1": {"otp": None, "expires_at": 0, "phone": None, "unlock_seconds": 5},
-    "box_2": {"otp": None, "expires_at": 0, "phone": None, "unlock_seconds": 5},
+    "box_1": {"otp": None, "expires_at": 0, "recipient": None, "unlock_seconds": 5},
+    "box_2": {"otp": None, "expires_at": 0, "recipient": None, "unlock_seconds": 5},
 }
 
 # قراءة المفاتيح السرية من Environment Variables في Render
-WHATSAPP_API_URL = os.environ.get("WHATSAPP_API_URL", "")
-WHATSAPP_TOKEN = os.environ.get("WHATSAPP_TOKEN", "")
 ESP_API_KEY = os.environ.get("ESP_API_KEY", "")
-
 TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
 TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "")
+TELEGRAM_BOT_USERNAME = os.environ.get("TELEGRAM_BOT_USERNAME", "SmartLockerAhmad_bot")
+
+
+def format_telegram_target(raw_target):
+    target = str(raw_target or TELEGRAM_CHAT_ID).strip()
+    if not target:
+        return ""
+    if "t.me/" in target:
+        target = target.rstrip("/").split("/")[-1]
+    if not target.lstrip("-").isdigit() and not target.startswith("@"):
+        target = f"@{target}"
+    return target
 
 
 def send_telegram_otp(box_name, otp, duration_label, chat_id=None):
-    target_chat = str(chat_id or TELEGRAM_CHAT_ID).strip()
+    target_chat = format_telegram_target(chat_id)
     if not TELEGRAM_BOT_TOKEN or not target_chat:
-        print(f"[Telegram Simulation] ChatID: {target_chat} | Box: {box_name} | OTP: {otp} | Duration: {duration_label}")
-        return False
+        print(f"[Telegram Simulation] Target: {target_chat} | Box: {box_name} | OTP: {otp} | Duration: {duration_label}")
+        return False, "لم يتم ضبط إعدادات بوت تليجرام في السيرفر"
 
     message = (
         "🔐 *نظام الصناديق الذكية*\n"
@@ -43,42 +52,17 @@ def send_telegram_otp(box_name, otp, duration_label, chat_id=None):
             "parse_mode": "Markdown",
         }
         resp = requests.post(url, json=payload, timeout=15)
-        if resp.status_code != 200:
-            print(f"[Telegram API Error] {resp.status_code}: {resp.text}")
-            return False
-        return True
+        data = resp.json() if resp.content else {}
+        if resp.status_code != 200 or not data.get("ok"):
+            desc = data.get("description", f"HTTP {resp.status_code}")
+            print(f"[Telegram API Error] {desc}")
+            if "chat not found" in desc.lower() or "bot was blocked" in desc.lower() or "initiate conversation" in desc.lower():
+                return False, "افتح البوت واضغط Start أولاً، وتأكد من صحة المعرّف (يفضّل الرقم من @userinfobot)"
+            return False, f"تعذر الإرسال: {desc}"
+        return True, "تم الإرسال بنجاح"
     except Exception as e:
         print(f"[Telegram Error] {e}")
-        return False
-
-
-def send_whatsapp_message(phone, box_name, otp, duration_label):
-    if not WHATSAPP_API_URL or not WHATSAPP_TOKEN or not phone:
-        print(f"[Whatsapp Simulation] To: {phone} | Box: {box_name} | OTP: {otp} | Duration: {duration_label}")
-        return False
-
-    message = (
-        "أهلاً بك في نظام الصناديق الذكية\n"
-        "تم تأكيد حجزك بنجاح!\n"
-        f"الصندوق: {box_name}\n"
-        f"رمز الدخول (OTP): {otp}\n"
-        f"المدة: {duration_label}"
-    )
-
-    try:
-        headers = {
-            "Authorization": f"Bearer {WHATSAPP_TOKEN}",
-            "Content-Type": "application/json",
-        }
-        payload = {
-            "phone": phone,
-            "message": message,
-        }
-        resp = requests.post(WHATSAPP_API_URL, json=payload, headers=headers, timeout=10)
-        return resp.status_code in (200, 201)
-    except Exception as e:
-        print(f"[Whatsapp Error] {e}")
-        return False
+        return False, "خطأ في الاتصال بخادم تليجرام"
 
 
 def normalize_box_id(raw_box):
@@ -208,6 +192,7 @@ HTML_PAGE = """
       display: flex;
       justify-content: space-between;
       align-items: center;
+      gap: 8px;
     }
 
     .box-grid {
@@ -286,6 +271,42 @@ HTML_PAGE = """
       color: #38bdf8;
     }
 
+    .tg-box {
+      background: rgba(14, 165, 233, 0.08);
+      border: 1px solid rgba(56, 189, 248, 0.28);
+      border-radius: 14px;
+      padding: 12px;
+      margin-bottom: 14px;
+    }
+    .tg-top {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+      margin-bottom: 8px;
+      flex-wrap: wrap;
+    }
+    .tg-link {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 6px 12px;
+      border-radius: 999px;
+      background: #0284c7;
+      color: #fff;
+      text-decoration: none;
+      font-size: 12px;
+      font-weight: bold;
+    }
+    .tg-link:hover { background: #0369a1; }
+    .tg-hint {
+      font-size: 11.5px;
+      color: var(--muted);
+      margin-top: 6px;
+      line-height: 1.5;
+    }
+    .tg-hint a { color: #38bdf8; text-decoration: none; }
+
     input[type="text"] {
       width: 100%;
       padding: 12px 14px;
@@ -294,7 +315,8 @@ HTML_PAGE = """
       background: var(--card-2);
       color: #fff;
       font-size: 14px;
-      margin-bottom: 14px;
+      direction: ltr;
+      text-align: left;
     }
     input[type="text"]:focus { outline: none; border-color: var(--accent); }
 
@@ -350,6 +372,23 @@ HTML_PAGE = """
       color: #38bdf8;
       font-size: 15px;
       font-weight: bold;
+    }
+    .tg-status {
+      font-size: 12px;
+      padding: 8px 10px;
+      border-radius: 8px;
+      margin-bottom: 12px;
+      text-align: center;
+    }
+    .tg-status.ok {
+      background: rgba(34, 197, 94, 0.14);
+      color: #86efac;
+      border: 1px solid rgba(34, 197, 94, 0.3);
+    }
+    .tg-status.warn {
+      background: rgba(245, 158, 11, 0.14);
+      color: #fde68a;
+      border: 1px solid rgba(245, 158, 11, 0.35);
     }
     .actions {
       display: grid;
@@ -441,13 +480,22 @@ HTML_PAGE = """
       <div class="sec-box" id="durationBadge">10 ث</div>
     </div>
 
-    <div class="section-title">
-      <span>3. رقم الجوال (اختياري)</span>
+    <div class="tg-box">
+      <div class="tg-top">
+        <span style="font-size:13px;color:#e2e8f0;font-weight:bold;">3. معرّف تليجرام المستلم (Chat ID أو @username)</span>
+        <a class="tg-link" href="https://t.me/{{ bot_username }}" target="_blank" rel="noopener">
+          افتح بوت التليجرام ↗
+        </a>
+      </div>
+      <input type="text" id="telegramInput" placeholder="مثال: 9107579277 أو @username (اتركه فارغاً لحسابك الافتراضي)" />
+      <div class="tg-hint">
+        • يجب فتح <a href="https://t.me/{{ bot_username }}" target="_blank" rel="noopener">@{{ bot_username }}</a> والضغط على <b>Start</b> مرة واحدة.<br>
+        • لمعرفة رقم حسابك (Chat ID) افتح <a href="https://t.me/userinfobot" target="_blank" rel="noopener">@userinfobot</a> واضغط Start.
+      </div>
     </div>
-    <input type="text" id="phoneInput" placeholder="9665XXXXXXXX" />
 
     <button type="button" class="btn-primary" id="genBtn" onclick="generateCode()">
-      توليد وتفعيل كود OTP الآن
+      توليد وإرسال كود OTP عبر تليجرام
     </button>
 
     <div class="result-card" id="resultCard">
@@ -460,6 +508,7 @@ HTML_PAGE = """
         على لوحة مفاتيح الصندوق اكتب: <code id="keypadSeq">----#</code>
         <div style="font-size:11.5px;color:#94a3b8;margin-top:4px;" id="unlockNote"></div>
       </div>
+      <div class="tg-status ok" id="tgStatusBox"></div>
       <div class="actions">
         <button type="button" class="btn-secondary" onclick="copyOtp()">نسخ الكود</button>
         <button type="button" class="btn-danger" onclick="clearOtp()">إلغاء الكود</button>
@@ -479,7 +528,7 @@ HTML_PAGE = """
       const t = document.getElementById("toast");
       t.innerText = msg;
       t.classList.add("show");
-      setTimeout(() => t.classList.remove("show"), 2200);
+      setTimeout(() => t.classList.remove("show"), 2500);
     }
 
     function selectBox(boxId) {
@@ -521,9 +570,9 @@ HTML_PAGE = """
     async function generateCode() {
       const btn = document.getElementById("genBtn");
       btn.disabled = true;
-      btn.innerText = "جاري التوليد والربط...";
+      btn.innerText = "جاري التوليد والإرسال...";
 
-      const phone = document.getElementById("phoneInput").value.trim();
+      const telegramTarget = document.getElementById("telegramInput").value.trim();
 
       try {
         const res = await fetch("/api/generate-otp", {
@@ -533,7 +582,7 @@ HTML_PAGE = """
             box_id: selectedBox,
             duration_sec: selectedDuration,
             duration_label: `${selectedDuration} ثانية`,
-            phone: phone || null
+            telegram_chat_id: telegramTarget || null
           })
         });
         const data = await res.json();
@@ -546,8 +595,19 @@ HTML_PAGE = """
           document.getElementById("keypadSeq").innerText = `${data.otp}#`;
           document.getElementById("unlockNote").innerText =
             `سيفتح القفل لمدة ${data.duration_sec} ثوانٍ فور التحقق من السيرفر`;
+
+          const statusBox = document.getElementById("tgStatusBox");
+          if (data.telegram_sent) {
+            statusBox.className = "tg-status ok";
+            statusBox.innerText = `✓ تم إرسال الكود عبر تليجرام إلى: ${data.telegram_target}`;
+            showToast(`تم إرسال الكود ${data.otp} إلى تليجرام`);
+          } else {
+            statusBox.className = "tg-status warn";
+            statusBox.innerText = `⚠ تم تفعيل الكود ولكن تعذر إرسال تليجرام: ${data.telegram_message}`;
+            showToast("تم تفعيل الكود مع تنبيه في إرسال تليجرام");
+          }
+
           startCountdown(data.expires_in || 600);
-          showToast(data.telegram_sent ? `تم إرسال الكود ${data.otp} إلى تليجرام` : `تم تفعيل الكود ${data.otp} لـ ${data.box_id}`);
           await refreshStatus();
         } else {
           showToast(data.message || "تعذر توليد الكود");
@@ -556,7 +616,7 @@ HTML_PAGE = """
         showToast("خطأ في الاتصال بالسيرفر");
       } finally {
         btn.disabled = false;
-        btn.innerText = "توليد وتفعيل كود OTP الآن";
+        btn.innerText = "توليد وإرسال كود OTP عبر تليجرام";
       }
     }
 
@@ -617,7 +677,7 @@ HTML_PAGE = """
 
 @app.route("/", methods=["GET"])
 def home():
-    return render_template_string(HTML_PAGE)
+    return render_template_string(HTML_PAGE, bot_username=TELEGRAM_BOT_USERNAME)
 
 
 @app.route("/api/status", methods=["GET"])
@@ -654,8 +714,8 @@ def generate_otp():
     if not box_id or box_id not in boxes_db:
         return jsonify({"success": False, "valid": False, "message": "Unknown Box"}), 400
 
-    phone = data.get("phone")
-    telegram_chat_id = data.get("telegram_chat_id") or data.get("chat_id")
+    raw_tg = data.get("telegram_chat_id") or data.get("chat_id") or data.get("username")
+    target_chat = format_telegram_target(raw_tg)
     otp = str(data.get("otp") or random.randint(1000, 9999)).strip()
     unlock_seconds = compute_unlock_seconds(data)
     duration_label = data.get("duration_label") or f"{unlock_seconds} ثانية"
@@ -664,14 +724,13 @@ def generate_otp():
     boxes_db[box_id] = {
         "otp": otp,
         "expires_at": time.time() + ttl_seconds,
-        "phone": phone,
+        "recipient": target_chat,
         "unlock_seconds": unlock_seconds,
     }
 
-    telegram_sent = send_telegram_otp(box_id, otp, duration_label, chat_id=telegram_chat_id)
-
-    if phone:
-        send_whatsapp_message(phone, box_id, otp, duration_label)
+    telegram_sent, telegram_message = send_telegram_otp(
+        box_id, otp, duration_label, chat_id=target_chat
+    )
 
     return jsonify({
         "success": True,
@@ -682,6 +741,8 @@ def generate_otp():
         "unlock_duration": unlock_seconds,
         "expires_in": ttl_seconds,
         "telegram_sent": telegram_sent,
+        "telegram_target": target_chat,
+        "telegram_message": telegram_message,
         "message": f"OTP generated for {box_id}"
     }), 200
 

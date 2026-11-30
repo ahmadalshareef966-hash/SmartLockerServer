@@ -17,6 +17,40 @@ WHATSAPP_API_URL = os.environ.get("WHATSAPP_API_URL", "")
 WHATSAPP_TOKEN = os.environ.get("WHATSAPP_TOKEN", "")
 ESP_API_KEY = os.environ.get("ESP_API_KEY", "")
 
+TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
+TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "")
+
+
+def send_telegram_otp(box_name, otp, duration_label, chat_id=None):
+    target_chat = str(chat_id or TELEGRAM_CHAT_ID).strip()
+    if not TELEGRAM_BOT_TOKEN or not target_chat:
+        print(f"[Telegram Simulation] ChatID: {target_chat} | Box: {box_name} | OTP: {otp} | Duration: {duration_label}")
+        return False
+
+    message = (
+        "🔐 *نظام الصناديق الذكية*\n"
+        "تم توليد رمز التحقق بنجاح!\n"
+        f"• *الصندوق:* `{box_name}`\n"
+        f"• *رمز الدخول (OTP):* `{otp}`\n"
+        f"• *مدة فتح القفل:* {duration_label}"
+    )
+
+    try:
+        url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
+        payload = {
+            "chat_id": target_chat,
+            "text": message,
+            "parse_mode": "Markdown",
+        }
+        resp = requests.post(url, json=payload, timeout=15)
+        if resp.status_code != 200:
+            print(f"[Telegram API Error] {resp.status_code}: {resp.text}")
+            return False
+        return True
+    except Exception as e:
+        print(f"[Telegram Error] {e}")
+        return False
+
 
 def send_whatsapp_message(phone, box_name, otp, duration_label):
     if not WHATSAPP_API_URL or not WHATSAPP_TOKEN or not phone:
@@ -408,7 +442,7 @@ HTML_PAGE = """
     </div>
 
     <div class="section-title">
-      <span>3. رقم الجوال (اختياري لإرسال واتساب)</span>
+      <span>3. رقم الجوال (اختياري)</span>
     </div>
     <input type="text" id="phoneInput" placeholder="9665XXXXXXXX" />
 
@@ -513,7 +547,7 @@ HTML_PAGE = """
           document.getElementById("unlockNote").innerText =
             `سيفتح القفل لمدة ${data.duration_sec} ثوانٍ فور التحقق من السيرفر`;
           startCountdown(data.expires_in || 600);
-          showToast(`تم تفعيل الكود ${data.otp} لـ ${data.box_id}`);
+          showToast(data.telegram_sent ? `تم إرسال الكود ${data.otp} إلى تليجرام` : `تم تفعيل الكود ${data.otp} لـ ${data.box_id}`);
           await refreshStatus();
         } else {
           showToast(data.message || "تعذر توليد الكود");
@@ -621,9 +655,10 @@ def generate_otp():
         return jsonify({"success": False, "valid": False, "message": "Unknown Box"}), 400
 
     phone = data.get("phone")
+    telegram_chat_id = data.get("telegram_chat_id") or data.get("chat_id")
     otp = str(data.get("otp") or random.randint(1000, 9999)).strip()
     unlock_seconds = compute_unlock_seconds(data)
-    duration_label = data.get("duration_label") or f"{unlock_seconds}s"
+    duration_label = data.get("duration_label") or f"{unlock_seconds} ثانية"
 
     ttl_seconds = int(data.get("ttl_seconds", 600))
     boxes_db[box_id] = {
@@ -632,6 +667,8 @@ def generate_otp():
         "phone": phone,
         "unlock_seconds": unlock_seconds,
     }
+
+    telegram_sent = send_telegram_otp(box_id, otp, duration_label, chat_id=telegram_chat_id)
 
     if phone:
         send_whatsapp_message(phone, box_id, otp, duration_label)
@@ -644,6 +681,7 @@ def generate_otp():
         "duration_sec": unlock_seconds,
         "unlock_duration": unlock_seconds,
         "expires_in": ttl_seconds,
+        "telegram_sent": telegram_sent,
         "message": f"OTP generated for {box_id}"
     }), 200
 

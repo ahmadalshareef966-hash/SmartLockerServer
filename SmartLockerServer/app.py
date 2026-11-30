@@ -57,7 +57,7 @@ def send_telegram_otp(box_name, otp, duration_label, chat_id=None):
             desc = data.get("description", f"HTTP {resp.status_code}")
             print(f"[Telegram API Error] {desc}")
             if "chat not found" in desc.lower() or "bot was blocked" in desc.lower() or "initiate conversation" in desc.lower():
-                return False, "افتح البوت واضغط Start أولاً، وتأكد من صحة المعرّف (يفضّل الرقم من @userinfobot)"
+                return False, "افتح البوت واضغط Start أولاً، وتأكد من صحة المعرّف (الرقم Chat ID أدق)"
             return False, f"تعذر الإرسال: {desc}"
         return True, "تم الإرسال بنجاح"
     except Exception as e:
@@ -482,15 +482,15 @@ HTML_PAGE = """
 
     <div class="tg-box">
       <div class="tg-top">
-        <span style="font-size:13px;color:#e2e8f0;font-weight:bold;">3. معرّف تليجرام المستلم (Chat ID أو @username)</span>
+        <span style="font-size:13px;color:#e2e8f0;font-weight:bold;">3. معرّف تليجرام المستلم (Chat ID)</span>
         <a class="tg-link" href="https://t.me/{{ bot_username }}" target="_blank" rel="noopener">
           افتح بوت التليجرام ↗
         </a>
       </div>
-      <input type="text" id="telegramInput" placeholder="مثال: 9107579277 أو @username (اتركه فارغاً لحسابك الافتراضي)" />
+      <input type="text" id="telegramInput" placeholder="مثال: 9107579277 (اتركه فارغاً لحسابك الافتراضي)" />
       <div class="tg-hint">
-        • يجب فتح <a href="https://t.me/{{ bot_username }}" target="_blank" rel="noopener">@{{ bot_username }}</a> والضغط على <b>Start</b> مرة واحدة.<br>
-        • لمعرفة رقم حسابك (Chat ID) افتح <a href="https://t.me/userinfobot" target="_blank" rel="noopener">@userinfobot</a> واضغط Start.
+        • ادخل <a href="https://t.me/{{ bot_username }}" target="_blank" rel="noopener">@{{ bot_username }}</a> واضغط <b>Start</b> ليرسل لك البوت رقم الـ <b>Chat ID</b> الخاص بك مباشرة.<br>
+        • انسخ الرقم وضعه هنا ثم اضغط توليد الكود (أو اتركه فارغاً للإرسال للحساب الافتراضي).
       </div>
     </div>
 
@@ -673,6 +673,35 @@ HTML_PAGE = """
 </body>
 </html>
 """
+
+
+@app.route("/telegram-webhook", methods=["POST"])
+def telegram_webhook():
+    data = request.get_json(silent=True) or {}
+    message = data.get("message") or data.get("edited_message") or {}
+    text = (message.get("text") or "").strip()
+    chat = message.get("chat") or {}
+    chat_id = chat.get("id")
+    first_name = (message.get("from") or {}).get("first_name") or "صديقي"
+
+    if chat_id and (text.startswith("/start") or text.lower() in ("id", "/id")):
+        reply = (
+            f"أهلاً {first_name} 👋\n"
+            "هذا هو رقم معرّف المحادثة الخاص بك (Chat ID):\n\n"
+            f"`{chat_id}`\n\n"
+            "انسخ الرقم وضعه في خانة معرّف تليجرام في صفحة الصندوق الذكي لاستلام رمز التحقق (OTP)."
+        )
+        url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
+        try:
+            requests.post(
+                url,
+                json={"chat_id": chat_id, "text": reply, "parse_mode": "Markdown"},
+                timeout=10,
+            )
+        except Exception as e:
+            print(f"[Webhook Reply Error] {e}")
+
+    return jsonify({"ok": True}), 200
 
 
 @app.route("/", methods=["GET"])

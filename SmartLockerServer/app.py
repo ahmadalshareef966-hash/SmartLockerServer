@@ -1,578 +1,519 @@
 import os
-import time
 import random
-import requests
+import time
+import urllib.request
+import urllib.parse
+import json
 from flask import Flask, request, jsonify, render_template_string
 
 app = Flask(__name__)
 
-# قاعدة بيانات مؤقتة لإدارة الصندوقين بالوقت الفعلي
-boxes_db = {
-    "box_1": {"otp": None, "expires_at": 0, "recipient": None, "unlock_seconds": 5},
-    "box_2": {"otp": None, "expires_at": 0, "recipient": None, "unlock_seconds": 5},
+BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+DEFAULT_CHAT_ID = os.environ.get("TELEGRAM_DEFAULT_CHAT_ID", "").strip()
+
+BOXES = {
+    "box_1": {"label": "البوكس الأول", "code": None, "expires_at": 0, "duration_sec": 10},
+    "box_2": {"label": "البوكس الثاني", "code": None, "expires_at": 0, "duration_sec": 10},
 }
 
-# قراءة المفاتيح السرية من Environment Variables في Render
-ESP_API_KEY = os.environ.get("ESP_API_KEY", "")
-TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
-TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "")
-TELEGRAM_BOT_USERNAME = os.environ.get("TELEGRAM_BOT_USERNAME", "SmartLockerAhmad_bot")
 
-
-def format_telegram_target(raw_target):
-    target = str(raw_target or TELEGRAM_CHAT_ID).strip()
-    if not target:
-        return ""
-    if "t.me/" in target:
-        target = target.rstrip("/").split("/")[-1]
-    if not target.lstrip("-").isdigit() and not target.startswith("@"):
-        target = f"@{target}"
-    return target
-
-
-def send_telegram_otp(box_name, otp, duration_label, chat_id=None):
-    target_chat = format_telegram_target(chat_id)
-    if not TELEGRAM_BOT_TOKEN or not target_chat:
-        print(f"[Telegram Simulation] Target: {target_chat} | Box: {box_name} | OTP: {otp} | Duration: {duration_label}")
-        return False, "لم يتم ضبط إعدادات بوت تليجرام في السيرفر"
-
-    message = (
-        "🔐 *نظام الصناديق الذكية*\n"
-        "تم توليد رمز التحقق بنجاح!\n"
-        f"• *الصندوق:* `{box_name}`\n"
-        f"• *رمز الدخول (OTP):* `{otp}`\n"
-        f"• *مدة فتح القفل:* {duration_label}"
-    )
+def send_telegram_message(chat_id: str, text: str) -> tuple[bool, str]:
+    if not BOT_TOKEN:
+        return False, "لم يتم ضبط TELEGRAM_BOT_TOKEN في متغيرات البيئة."
+    url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
+    payload = urllib.parse.urlencode({
+        "chat_id": chat_id,
+        "text": text,
+        "parse_mode": "HTML"
+    }).encode("utf-8")
 
     try:
-        url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
-        payload = {
-            "chat_id": target_chat,
-            "text": message,
-            "parse_mode": "Markdown",
-        }
-        resp = requests.post(url, json=payload, timeout=15)
-        data = resp.json() if resp.content else {}
-        if resp.status_code != 200 or not data.get("ok"):
-            desc = data.get("description", f"HTTP {resp.status_code}")
-            print(f"[Telegram API Error] {desc}")
-            if "chat not found" in desc.lower() or "bot was blocked" in desc.lower() or "initiate conversation" in desc.lower():
-                return False, "افتح البوت واضغط Start أولاً، وتأكد من صحة المعرّف (الرقم Chat ID أدق)"
-            return False, f"تعذر الإرسال: {desc}"
-        return True, "تم الإرسال بنجاح"
+        req = urllib.request.Request(url, data=payload, method="POST")
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+            if data.get("ok"):
+                return True, "تم الإرسال"
+            return False, data.get("description", "تعذر الإرسال من تليجرام.")
     except Exception as e:
-        print(f"[Telegram Error] {e}")
-        return False, "خطأ في الاتصال بخادم تليجرام"
+        return False, f"خطأ أثناء الاتصال بتليجرام: {e}"
 
 
-def normalize_box_id(raw_box):
-    if not raw_box:
-        return None
-    cleaned = str(raw_box).strip().lower().replace("-", "_").replace(" ", "_")
-    mapping = {
-        "box_1": "box_1",
-        "box1": "box_1",
-        "1": "box_1",
-        "box_2": "box_2",
-        "box2": "box_2",
-        "2": "box_2",
-    }
-    return mapping.get(cleaned)
-
-
-def compute_unlock_seconds(data):
-    for key in ["duration_sec", "unlock_duration", "duration", "seconds"]:
-        if key in data and data[key] is not None:
-            try:
-                val = int(float(data[key]))
-                if val > 0:
-                    return max(2, min(60, val))
-            except (ValueError, TypeError):
-                pass
-
-    if "duration_min" in data and data["duration_min"] is not None:
-        try:
-            mins = float(data["duration_min"])
-            if mins > 0:
-                return max(2, min(60, int(mins * 60)))
-        except (ValueError, TypeError):
-            pass
-
-    if "hours" in data and data["hours"] is not None:
-        try:
-            hrs = float(data["hours"])
-            if hrs > 0:
-                return max(5, min(60, int(hrs * 10)))
-        except (ValueError, TypeError):
-            pass
-
-    return 5
-
-
-HTML_PAGE = """
-<!DOCTYPE html>
+HTML_PAGE = """<!DOCTYPE html>
 <html lang="ar" dir="rtl">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>نظام الصندوق الذكي لتسليم الطرود</title>
+  <title>الصندوق الذكي لتسليم الطرود</title>
   <style>
-    :root {
-      --bg: #070d19;
-      --card: #0f172a;
-      --card-2: #162036;
-      --border: #263554;
-      --text: #f8fafc;
-      --muted: #94a3b8;
-      --accent: #0ea5e9;
-      --accent-hover: #0284c7;
-      --success: #22c55e;
-      --danger: #ef4444;
-      --warn: #f59e0b;
-    }
-    * { box-sizing: border-box; font-family: Tahoma, Arial, sans-serif; transition: all 0.2s ease; }
+    * { box-sizing: border-box; font-family: "Segoe UI", Tahoma, Arial, sans-serif; }
     body {
       margin: 0;
       min-height: 100vh;
-      background: radial-gradient(circle at top, #132242 0%, var(--bg) 70%);
-      color: var(--text);
+      background: radial-gradient(circle at top, #0c2238 0%, #06101c 100%);
+      color: #e6f1ff;
       display: flex;
-      align-items: center;
       justify-content: center;
-      padding: 20px;
-    }
-    .shell {
-      width: 100%;
-      max-width: 540px;
-      background: rgba(15, 23, 42, 0.94);
-      border: 1px solid var(--border);
-      border-radius: 20px;
-      padding: 24px;
-      box-shadow: 0 25px 60px rgba(0, 0, 0, 0.55);
-      backdrop-filter: blur(10px);
-    }
-    .header {
-      display: flex;
       align-items: center;
+      padding: 24px 14px;
+    }
+    .card {
+      width: 100%;
+      max-width: 560px;
+      background: rgba(11, 25, 43, 0.94);
+      border: 1px solid rgba(56, 189, 248, 0.22);
+      border-radius: 18px;
+      padding: 24px;
+      box-shadow: 0 20px 50px rgba(0, 0, 0, 0.55);
+    }
+    .top-bar {
+      display: flex;
       justify-content: space-between;
-      gap: 10px;
+      align-items: flex-start;
+      gap: 12px;
       margin-bottom: 18px;
     }
-    h1 { margin: 0; font-size: 21px; color: #38bdf8; }
-    .sub { margin: 4px 0 0; font-size: 12.5px; color: var(--muted); }
-    .live-badge {
-      display: inline-flex;
-      align-items: center;
-      gap: 6px;
+    h1 {
+      margin: 0;
+      font-size: 1.55rem;
+      color: #38bdf8;
+    }
+    .subtitle {
+      margin: 4px 0 0;
+      color: #94a3b8;
+      font-size: 0.92rem;
+    }
+    .status-badge {
+      background: rgba(16, 185, 129, 0.16);
+      color: #34d399;
+      border: 1px solid rgba(16, 185, 129, 0.4);
       padding: 6px 12px;
       border-radius: 999px;
-      background: rgba(34, 197, 94, 0.12);
-      border: 1px solid rgba(34, 197, 94, 0.35);
-      color: #4ade80;
-      font-size: 12px;
+      font-size: 0.85rem;
+      font-weight: 600;
       white-space: nowrap;
     }
-    .dot {
-      width: 8px;
-      height: 8px;
-      border-radius: 50%;
-      background: #4ade80;
-      box-shadow: 0 0 10px #4ade80;
-      animation: pulse 1.6s infinite;
-    }
-    @keyframes pulse {
-      0%, 100% { transform: scale(1); opacity: 1; }
-      50% { transform: scale(1.35); opacity: 0.65; }
-    }
-
     .section-title {
-      font-size: 13px;
-      color: #cbd5e1;
-      margin: 14px 0 8px;
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      gap: 8px;
+      font-size: 1rem;
+      font-weight: 700;
+      margin: 18px 0 10px;
+      color: #f1f5f9;
     }
-
-    .box-grid {
+    .hint-code {
+      color: #38bdf8;
+      font-size: 0.85rem;
+      font-family: monospace;
+      margin-bottom: 8px;
+      display: block;
+      text-align: left;
+    }
+    .boxes-grid {
       display: grid;
       grid-template-columns: 1fr 1fr;
       gap: 12px;
     }
-    .box-card {
-      background: var(--card-2);
-      border: 1.5px solid var(--border);
-      border-radius: 14px;
+    .box-option {
+      background: #0d1f36;
+      border: 1.5px solid #1e3a5f;
+      border-radius: 12px;
       padding: 14px;
       cursor: pointer;
-      text-align: right;
-      position: relative;
+      transition: 0.2s;
     }
-    .box-card:hover { border-color: #38bdf8; transform: translateY(-2px); }
-    .box-card.active {
+    .box-option.active {
       border-color: #38bdf8;
-      background: linear-gradient(145deg, rgba(14, 165, 233, 0.16), var(--card-2));
-      box-shadow: 0 0 0 1px rgba(56, 189, 248, 0.35);
+      background: rgba(14, 165, 233, 0.14);
     }
-    .box-top { display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px; }
-    .box-name { font-weight: bold; font-size: 15px; color: #fff; }
+    .box-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-bottom: 6px;
+    }
+    .box-name { font-weight: 700; font-size: 1.05rem; }
     .pill {
-      font-size: 11px;
+      font-size: 0.75rem;
       padding: 2px 8px;
       border-radius: 999px;
-      background: rgba(148, 163, 184, 0.15);
+      background: rgba(148, 163, 184, 0.18);
       color: #cbd5e1;
     }
-    .pill.active-otp {
-      background: rgba(34, 197, 94, 0.18);
-      color: #4ade80;
-      border: 1px solid rgba(34, 197, 94, 0.35);
+    .pill.active-pill {
+      background: rgba(16, 185, 129, 0.2);
+      color: #34d399;
     }
-    .box-meta { font-size: 12px; color: var(--muted); }
-
-    .chips {
+    .box-meta { font-size: 0.83rem; color: #94a3b8; }
+    .duration-inline {
+      font-size: 0.85rem;
+      color: #94a3b8;
+      margin-bottom: 10px;
+    }
+    .presets {
       display: flex;
       flex-wrap: wrap;
       gap: 8px;
-      margin-bottom: 10px;
+      margin-bottom: 14px;
     }
-    .chip {
-      padding: 8px 13px;
-      border-radius: 10px;
-      border: 1px solid var(--border);
-      background: var(--card-2);
+    .preset-btn {
+      background: #0d1f36;
       color: #e2e8f0;
-      font-size: 13px;
+      border: 1px solid #1e3a5f;
+      border-radius: 9px;
+      padding: 8px 14px;
       cursor: pointer;
+      font-weight: 600;
+      transition: 0.18s;
     }
-    .chip.selected {
-      background: var(--accent);
-      border-color: var(--accent);
+    .preset-btn.active {
+      background: #0284c7;
+      border-color: #38bdf8;
       color: #fff;
-      font-weight: bold;
     }
-    .custom-row {
+    .slider-row {
       display: flex;
       align-items: center;
-      gap: 10px;
-      margin-bottom: 14px;
+      gap: 12px;
     }
-    input[type="range"] { flex: 1; accent-color: var(--accent); cursor: pointer; }
-    .sec-box {
-      min-width: 72px;
-      text-align: center;
-      padding: 7px 10px;
-      border-radius: 10px;
-      background: var(--card-2);
-      border: 1px solid var(--border);
-      font-size: 13px;
-      font-weight: bold;
+    .slider-val {
+      background: #0d1f36;
+      border: 1px solid #38bdf8;
       color: #38bdf8;
+      padding: 8px 12px;
+      border-radius: 9px;
+      font-weight: 700;
+      min-width: 68px;
+      text-align: center;
     }
-
+    input[type="range"] {
+      flex: 1;
+      accent-color: #0ea5e9;
+      cursor: pointer;
+    }
     .tg-box {
-      background: rgba(14, 165, 233, 0.08);
-      border: 1px solid rgba(56, 189, 248, 0.28);
+      margin-top: 18px;
+      background: rgba(13, 31, 54, 0.85);
+      border: 1px solid rgba(56, 189, 248, 0.2);
       border-radius: 14px;
-      padding: 12px;
-      margin-bottom: 14px;
+      padding: 16px;
     }
     .tg-top {
       display: flex;
       justify-content: space-between;
       align-items: center;
-      gap: 8px;
-      margin-bottom: 8px;
+      gap: 10px;
       flex-wrap: wrap;
+      margin-bottom: 12px;
     }
-    .tg-link {
-      display: inline-flex;
-      align-items: center;
-      gap: 6px;
-      padding: 6px 12px;
-      border-radius: 999px;
+    .bot-link-btn {
       background: #0284c7;
       color: #fff;
       text-decoration: none;
-      font-size: 12px;
-      font-weight: bold;
+      padding: 7px 13px;
+      border-radius: 9px;
+      font-size: 0.88rem;
+      font-weight: 600;
     }
-    .tg-link:hover { background: #0369a1; }
-    .tg-hint {
-      font-size: 11.5px;
-      color: var(--muted);
-      margin-top: 6px;
-      line-height: 1.5;
-    }
-    .tg-hint a { color: #38bdf8; text-decoration: none; }
-
-    input[type="text"] {
+    .chat-input {
       width: 100%;
+      background: #071322;
+      border: 1px solid #26466d;
+      border-radius: 10px;
       padding: 12px 14px;
-      border-radius: 12px;
-      border: 1px solid var(--border);
-      background: var(--card-2);
-      color: #fff;
-      font-size: 14px;
-      direction: ltr;
-      text-align: left;
+      color: #f8fafc;
+      font-size: 0.98rem;
+      outline: none;
     }
-    input[type="text"]:focus { outline: none; border-color: var(--accent); }
-
-    .btn-primary {
+    .chat-input:focus { border-color: #38bdf8; }
+    .tg-notes {
+      margin: 10px 0 0;
+      padding-right: 18px;
+      color: #94a3b8;
+      font-size: 0.86rem;
+      line-height: 1.7;
+    }
+    .tg-notes a { color: #38bdf8; text-decoration: none; font-weight: 600; }
+    .primary-btn {
+      margin-top: 18px;
       width: 100%;
-      padding: 14px;
-      border: none;
-      border-radius: 12px;
       background: linear-gradient(90deg, #0284c7, #0ea5e9);
       color: #fff;
-      font-size: 15px;
-      font-weight: bold;
+      border: none;
+      border-radius: 12px;
+      padding: 14px;
+      font-size: 1.05rem;
+      font-weight: 700;
       cursor: pointer;
-      box-shadow: 0 10px 24px rgba(14, 165, 233, 0.28);
     }
-    .btn-primary:hover { filter: brightness(1.08); transform: translateY(-1px); }
-
+    .primary-btn:disabled { opacity: 0.6; cursor: not-allowed; }
+    .error-msg {
+      margin-top: 12px;
+      background: rgba(239, 68, 68, 0.14);
+      border: 1px solid rgba(239, 68, 68, 0.45);
+      color: #fca5a5;
+      padding: 11px 14px;
+      border-radius: 10px;
+      font-size: 0.92rem;
+      display: none;
+    }
     .result-card {
       margin-top: 18px;
+      background: rgba(6, 78, 59, 0.25);
+      border: 1px solid rgba(16, 185, 129, 0.45);
+      border-radius: 14px;
       padding: 18px;
-      border-radius: 16px;
-      background: rgba(20, 83, 45, 0.22);
-      border: 1px solid rgba(74, 222, 128, 0.45);
       display: none;
     }
     .result-top {
       display: flex;
       justify-content: space-between;
       align-items: center;
-      font-size: 12.5px;
-      color: #bbf7d0;
-    }
-    .otp-big {
-      font-size: 40px;
-      font-weight: bold;
-      letter-spacing: 8px;
-      color: #4ade80;
-      text-align: center;
-      margin: 10px 0;
-      direction: ltr;
-    }
-    .keypad-sim {
-      background: #090f1d;
-      border: 1px solid #1e293b;
-      border-radius: 10px;
-      padding: 10px;
-      text-align: center;
-      font-size: 13px;
-      color: #e2e8f0;
+      font-size: 0.9rem;
+      color: #cbd5e1;
       margin-bottom: 12px;
     }
-    .keypad-sim code {
+    .timer-box {
+      background: rgba(15, 23, 42, 0.75);
+      border: 1px solid rgba(56, 189, 248, 0.35);
       color: #38bdf8;
-      font-size: 15px;
-      font-weight: bold;
-    }
-    .tg-status {
-      font-size: 12px;
-      padding: 8px 10px;
+      padding: 4px 10px;
       border-radius: 8px;
-      margin-bottom: 12px;
+      font-weight: 700;
+      font-family: monospace;
+    }
+    .otp-display {
+      background: #1d4ed8;
+      color: #fff;
+      font-size: 2rem;
+      font-weight: 800;
+      letter-spacing: 10px;
       text-align: center;
+      padding: 14px;
+      border-radius: 10px;
+      margin-bottom: 14px;
+      font-family: monospace;
     }
-    .tg-status.ok {
-      background: rgba(34, 197, 94, 0.14);
-      color: #86efac;
-      border: 1px solid rgba(34, 197, 94, 0.3);
+    .keypad-box {
+      background: rgba(9, 20, 36, 0.85);
+      border: 1px solid rgba(148, 163, 184, 0.2);
+      border-radius: 10px;
+      padding: 12px;
+      text-align: center;
+      margin-bottom: 12px;
     }
-    .tg-status.warn {
-      background: rgba(245, 158, 11, 0.14);
-      color: #fde68a;
-      border: 1px solid rgba(245, 158, 11, 0.35);
+    .keypad-cmd { font-size: 1.08rem; font-weight: 700; color: #f8fafc; }
+    .keypad-cmd span { color: #38bdf8; font-family: monospace; }
+    .keypad-sub { font-size: 0.85rem; color: #94a3b8; margin-top: 4px; }
+    .tg-status {
+      background: rgba(16, 185, 129, 0.16);
+      border: 1px solid rgba(16, 185, 129, 0.35);
+      color: #6ee7b7;
+      padding: 10px 12px;
+      border-radius: 9px;
+      text-align: center;
+      font-size: 0.92rem;
+      margin-bottom: 12px;
     }
-    .actions {
+    .actions-row {
       display: grid;
       grid-template-columns: 1fr 1fr;
       gap: 10px;
     }
-    .btn-secondary {
-      padding: 10px;
-      border-radius: 10px;
-      border: 1px solid var(--border);
-      background: var(--card-2);
+    .btn-copy {
+      background: #1e293b;
       color: #f1f5f9;
-      font-size: 13px;
-      cursor: pointer;
-    }
-    .btn-secondary:hover { border-color: #38bdf8; }
-    .btn-danger {
+      border: 1px solid #475569;
       padding: 10px;
-      border-radius: 10px;
-      border: 1px solid rgba(239, 68, 68, 0.4);
-      background: rgba(239, 68, 68, 0.14);
-      color: #fca5a5;
-      font-size: 13px;
+      border-radius: 9px;
+      font-weight: 700;
       cursor: pointer;
     }
-    .toast {
-      position: fixed;
-      bottom: 20px;
-      left: 50%;
-      transform: translateX(-50%) translateY(20px);
-      background: #0f172a;
-      color: #fff;
-      border: 1px solid #38bdf8;
-      padding: 10px 18px;
-      border-radius: 999px;
-      font-size: 13px;
-      opacity: 0;
-      pointer-events: none;
-      z-index: 50;
+    .btn-cancel {
+      background: rgba(127, 29, 29, 0.45);
+      color: #fecaca;
+      border: 1px solid rgba(248, 113, 113, 0.45);
+      padding: 10px;
+      border-radius: 9px;
+      font-weight: 700;
+      cursor: pointer;
     }
-    .toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
   </style>
 </head>
 <body>
-  <div class="shell">
-    <div class="header">
+  <div class="card">
+    <div class="top-bar">
       <div>
         <h1>الصندوق الذكي لتسليم الطرود</h1>
-        <p class="sub">تحكم تفاعلي بالصندوقين والمدة الزمنية ورمز التحقق (OTP)</p>
+        <p class="subtitle">تحكم تفاعلي بالصندوقين والمدة الزمنية ورمز التحقق (OTP)</p>
       </div>
-      <div class="live-badge"><span class="dot"></span> متصل بالسيرفر</div>
+      <div class="status-badge">● متصل بالسيرفر</div>
     </div>
 
-    <div class="section-title">
-      <span>1. اختر الصندوق المستهدف</span>
-      <span id="selectedBoxLabel" style="color:#38bdf8;font-weight:bold;">box_1</span>
-    </div>
-    <div class="box-grid">
-      <div class="box-card active" id="card_box_1" onclick="selectBox('box_1')">
-        <div class="box-top">
+    <div class="section-title">1. اختر الصندوق المستهدف</div>
+    <span class="hint-code" id="selectedBoxCode">box_1</span>
+    <div class="boxes-grid">
+      <div class="box-option active" id="opt-box_1" onclick="selectBox('box_1')">
+        <div class="box-header">
           <span class="box-name">البوكس الأول</span>
-          <span class="pill" id="pill_box_1">فارغ</span>
+          <span class="pill" id="pill-box_1">فارغ</span>
         </div>
-        <div class="box-meta" id="meta_box_1">المعرف: box_1 • جاهز</div>
+        <div class="box-meta" id="meta-box_1">المعرف: box_1 • جاهز للاستقبال</div>
       </div>
-
-      <div class="box-card" id="card_box_2" onclick="selectBox('box_2')">
-        <div class="box-top">
+      <div class="box-option" id="opt-box_2" onclick="selectBox('box_2')">
+        <div class="box-header">
           <span class="box-name">البوكس الثاني</span>
-          <span class="pill" id="pill_box_2">فارغ</span>
+          <span class="pill" id="pill-box_2">فارغ</span>
         </div>
-        <div class="box-meta" id="meta_box_2">المعرف: box_2 • جاهز</div>
+        <div class="box-meta" id="meta-box_2">المعرف: box_2 • جاهز للاستقبال</div>
       </div>
     </div>
 
-    <div class="section-title">
-      <span>2. مدة بقاء القفل مفتوحاً (بالثواني)</span>
-      <span id="durationHint" style="color:#94a3b8;font-size:12px;">يُرسل للـ ESP32 كـ duration_sec</span>
+    <div class="section-title">2. يرجى تحديد المدة المناسبة لبقاء لفتح القفل</div>
+    <div class="duration-inline">يُرسل للـ ESP32 كـ <code>duration_sec</code></div>
+
+    <div class="presets">
+      <button type="button" class="preset-btn" onclick="setDuration(5)">5 ث</button>
+      <button type="button" class="preset-btn active" onclick="setDuration(10)">10 ث</button>
+      <button type="button" class="preset-btn" onclick="setDuration(15)">15 ث</button>
+      <button type="button" class="preset-btn" onclick="setDuration(20)">20 ث</button>
+      <button type="button" class="preset-btn" onclick="setDuration(30)">30 ث</button>
     </div>
-    <div class="chips" id="presetChips">
-      <button type="button" class="chip" onclick="setDuration(5)">5 ث</button>
-      <button type="button" class="chip selected" onclick="setDuration(10)">10 ث</button>
-      <button type="button" class="chip" onclick="setDuration(15)">15 ث</button>
-      <button type="button" class="chip" onclick="setDuration(20)">20 ث</button>
-      <button type="button" class="chip" onclick="setDuration(30)">30 ث</button>
-    </div>
-    <div class="custom-row">
-      <input type="range" id="durationSlider" min="2" max="60" value="10" oninput="setDuration(this.value)" />
-      <div class="sec-box" id="durationBadge">10 ث</div>
+
+    <div class="slider-row">
+      <div class="slider-val" id="durationLabel">10 ث</div>
+      <input type="range" id="durationSlider" min="3" max="60" value="10" oninput="setDuration(this.value)" />
     </div>
 
     <div class="tg-box">
       <div class="tg-top">
-        <span style="font-size:13px;color:#e2e8f0;font-weight:bold;">3. معرّف تليجرام المستلم (Chat ID)</span>
-        <a class="tg-link" href="https://t.me/{{ bot_username }}" target="_blank" rel="noopener">
-          افتح بوت التليجرام ↗
-        </a>
+        <div class="section-title" style="margin:0;">3. معرّف تليجرام المستلم (Chat ID)</div>
+        <a class="bot-link-btn" href="https://t.me/SmartLockerAhmad_bot" target="_blank">افتح بوت التليجرام ↗</a>
       </div>
-      <input type="text" id="telegramInput" placeholder="مثال: 9107579277 (اتركه فارغاً لحسابك الافتراضي)" />
-      <div class="tg-hint">
-        • ادخل <a href="https://t.me/{{ bot_username }}" target="_blank" rel="noopener">@{{ bot_username }}</a> واضغط <b>Start</b> ليرسل لك البوت رقم الـ <b>Chat ID</b> الخاص بك مباشرة.<br>
-        • انسخ الرقم وضعه هنا ثم اضغط توليد الكود (أو اتركه فارغاً للإرسال للحساب الافتراضي).
-      </div>
+
+      <input
+        type="text"
+        class="chat-input"
+        id="chatIdInput"
+        placeholder="أدخل رقم Chat ID الخاص بك (مثال فقط: 9107579277)"
+        autocomplete="off"
+      />
+
+      <ul class="tg-notes">
+        <li>ادخل <a href="https://t.me/SmartLockerAhmad_bot" target="_blank">@SmartLockerAhmad_bot</a> واضغط <b>Start</b> ليرسل لك البوت رقم الـ <b>Chat ID</b> الخاص بك مباشرة.</li>
+        <li>يرجى إدخال رقم الـ <b>Chat ID</b> الخاص بك هنا قبل الضغط على توليد الكود (لن يتم توليد الكود على الرقم التوضيحي أو بدون معرّف صحيح).</li>
+      </ul>
     </div>
 
-    <button type="button" class="btn-primary" id="genBtn" onclick="generateCode()">
+    <div class="error-msg" id="errorBox"></div>
+
+    <button type="button" class="primary-btn" id="generateBtn" onclick="generateOtp()">
       توليد وإرسال كود OTP عبر تليجرام
     </button>
 
     <div class="result-card" id="resultCard">
       <div class="result-top">
-        <span id="resBoxInfo">الصندوق: box_1</span>
-        <span id="resTimer">صالح لمدة: --:--</span>
+        <span id="activeBoxLabel">مفعّل على: box_1</span>
+        <span class="timer-box" id="countdownTimer">المدة: 00:10</span>
       </div>
-      <div class="otp-big" id="otpValue">----</div>
-      <div class="keypad-sim">
-        على لوحة مفاتيح الصندوق اكتب: <code id="keypadSeq">----#</code>
-        <div style="font-size:11.5px;color:#94a3b8;margin-top:4px;" id="unlockNote"></div>
+
+      <div class="otp-display" id="otpCodeText">----</div>
+
+      <div class="keypad-box">
+        <div class="keypad-cmd">على لوحة مفاتيح الصندوق اكتب: <span id="keypadHint">----#</span></div>
+        <div class="keypad-sub" id="keypadSubText">سيفتح القفل لمدة 10 ثوانٍ فور التحقق من السيرفر</div>
       </div>
-      <div class="tg-status ok" id="tgStatusBox"></div>
-      <div class="actions">
-        <button type="button" class="btn-secondary" onclick="copyOtp()">نسخ الكود</button>
-        <button type="button" class="btn-danger" onclick="clearOtp()">إلغاء الكود</button>
+
+      <div class="tg-status" id="tgStatusText">✓ تم إرسال الكود عبر تليجرام</div>
+
+      <div class="actions-row">
+        <button type="button" class="btn-copy" onclick="copyOtp()">نسخ الكود</button>
+        <button type="button" class="btn-cancel" onclick="cancelOtp()">إلغاء الكود</button>
       </div>
     </div>
   </div>
 
-  <div class="toast" id="toast"></div>
-
   <script>
     let selectedBox = "box_1";
     let selectedDuration = 10;
-    let currentOtp = "";
-    let countdownInterval = null;
+    let currentOtp = null;
+    let timerInterval = null;
 
-    function showToast(msg) {
-      const t = document.getElementById("toast");
-      t.innerText = msg;
-      t.classList.add("show");
-      setTimeout(() => t.classList.remove("show"), 2500);
+    function showError(msg) {
+      const el = document.getElementById("errorBox");
+      el.textContent = msg;
+      el.style.display = "block";
+    }
+
+    function clearError() {
+      const el = document.getElementById("errorBox");
+      el.textContent = "";
+      el.style.display = "none";
     }
 
     function selectBox(boxId) {
       selectedBox = boxId;
-      document.getElementById("selectedBoxLabel").innerText = boxId;
-      document.getElementById("card_box_1").classList.toggle("active", boxId === "box_1");
-      document.getElementById("card_box_2").classList.toggle("active", boxId === "box_2");
+      document.getElementById("selectedBoxCode").textContent = boxId;
+      document.getElementById("opt-box_1").classList.toggle("active", boxId === "box_1");
+      document.getElementById("opt-box_2").classList.toggle("active", boxId === "box_2");
       refreshStatus();
     }
 
-    function setDuration(sec) {
-      selectedDuration = Math.max(2, Math.min(60, Number(sec) || 10));
-      document.getElementById("durationSlider").value = selectedDuration;
-      document.getElementById("durationBadge").innerText = `${selectedDuration} ث`;
-      document.querySelectorAll("#presetChips .chip").forEach((btn) => {
-        const val = parseInt(btn.innerText, 10);
-        btn.classList.toggle("selected", val === selectedDuration);
+    function setDuration(val) {
+      const num = Math.max(3, Math.min(60, parseInt(val, 10) || 10));
+      selectedDuration = num;
+      document.getElementById("durationLabel").textContent = `${num} ث`;
+      document.getElementById("durationSlider").value = num;
+
+      document.querySelectorAll(".preset-btn").forEach((btn) => {
+        const btnSec = parseInt(btn.textContent, 10);
+        btn.classList.toggle("active", btnSec === num);
       });
     }
 
-    function startCountdown(secondsLeft) {
-      if (countdownInterval) clearInterval(countdownInterval);
-      let rem = Math.max(0, Math.floor(secondsLeft));
-      const updateText = () => {
-        const m = String(Math.floor(rem / 60)).padStart(2, "0");
-        const s = String(rem % 60).padStart(2, "0");
-        document.getElementById("resTimer").innerText = `صلاحية الكود: ${m}:${s}`;
-        if (rem <= 0) {
-          clearInterval(countdownInterval);
-          document.getElementById("resTimer").innerText = "انتهت صلاحية الكود";
-          refreshStatus();
-        }
-        rem -= 1;
-      };
-      updateText();
-      countdownInterval = setInterval(updateText, 1000);
+    function formatSecondsMMSS(totalSec) {
+      const safeSec = Math.max(0, Math.floor(totalSec));
+      const mins = String(Math.floor(safeSec / 60)).padStart(2, "0");
+      const secs = String(safeSec % 60).padStart(2, "0");
+      return `${mins}:${secs}`;
     }
 
-    async function generateCode() {
-      const btn = document.getElementById("genBtn");
-      btn.disabled = true;
-      btn.innerText = "جاري التوليد والإرسال...";
+    function startSecondsTimer(seconds) {
+      if (timerInterval) clearInterval(timerInterval);
+      let remaining = Math.max(1, parseInt(seconds, 10) || 10);
 
-      const telegramTarget = document.getElementById("telegramInput").value.trim();
+      const updateText = () => {
+        document.getElementById("countdownTimer").textContent = `المدة: ${formatSecondsMMSS(remaining)}`;
+      };
+
+      updateText();
+      timerInterval = setInterval(() => {
+        remaining -= 1;
+        updateText();
+        if (remaining <= 0) {
+          clearInterval(timerInterval);
+          timerInterval = null;
+          refreshStatus();
+        }
+      }, 1000);
+    }
+
+    async function generateOtp() {
+      clearError();
+      const rawChatId = document.getElementById("chatIdInput").value.trim();
+
+      if (!rawChatId) {
+        showError("يرجى إدخال رقم Chat ID الخاص بك من البوت أولاً قبل توليد الكود.");
+        document.getElementById("chatIdInput").focus();
+        return;
+      }
+
+      if (!/^-?\d+$/.test(rawChatId)) {
+        showError("رقم Chat ID يجب أن يكون أرقاماً صحيحة فقط كما يرسلها البوت عند كتابة /start.");
+        document.getElementById("chatIdInput").focus();
+        return;
+      }
+
+      const btn = document.getElementById("generateBtn");
+      btn.disabled = true;
+      btn.textContent = "جاري التوليد والإرسال...";
 
       try {
         const res = await fetch("/api/generate-otp", {
@@ -581,243 +522,207 @@ HTML_PAGE = """
           body: JSON.stringify({
             box_id: selectedBox,
             duration_sec: selectedDuration,
-            duration_label: `${selectedDuration} ثانية`,
-            telegram_chat_id: telegramTarget || null
+            chat_id: rawChatId
           })
         });
         const data = await res.json();
 
-        if (data.success) {
-          currentOtp = data.otp;
-          document.getElementById("resultCard").style.display = "block";
-          document.getElementById("resBoxInfo").innerText = `مفعّل على: ${data.box_id}`;
-          document.getElementById("otpValue").innerText = data.otp;
-          document.getElementById("keypadSeq").innerText = `${data.otp}#`;
-          document.getElementById("unlockNote").innerText =
-            `سيفتح القفل لمدة ${data.duration_sec} ثوانٍ فور التحقق من السيرفر`;
-
-          const statusBox = document.getElementById("tgStatusBox");
-          if (data.telegram_sent) {
-            statusBox.className = "tg-status ok";
-            statusBox.innerText = `✓ تم إرسال الكود عبر تليجرام إلى: ${data.telegram_target}`;
-            showToast(`تم إرسال الكود ${data.otp} إلى تليجرام`);
-          } else {
-            statusBox.className = "tg-status warn";
-            statusBox.innerText = `⚠ تم تفعيل الكود ولكن تعذر إرسال تليجرام: ${data.telegram_message}`;
-            showToast("تم تفعيل الكود مع تنبيه في إرسال تليجرام");
-          }
-
-          startCountdown(data.expires_in || 600);
-          await refreshStatus();
-        } else {
-          showToast(data.message || "تعذر توليد الكود");
+        if (!res.ok || !data.ok) {
+          showError(data.error || "تعذر توليد الكود أو إرساله.");
+          return;
         }
+
+        currentOtp = data.code;
+        document.getElementById("activeBoxLabel").textContent = `مفعّل على: ${data.box_id}`;
+        document.getElementById("otpCodeText").textContent = data.code;
+        document.getElementById("keypadHint").textContent = `${data.code}#`;
+        document.getElementById("keypadSubText").textContent =
+          `سيفتح القفل لمدة ${data.duration_sec} ثوانٍ فور التحقق من السيرفر`;
+        document.getElementById("tgStatusText").textContent =
+          `✓ تم إرسال الكود عبر تليجرام إلى: ${data.chat_id}`;
+        document.getElementById("resultCard").style.display = "block";
+
+        startSecondsTimer(data.duration_sec);
+        refreshStatus();
       } catch (err) {
-        showToast("خطأ في الاتصال بالسيرفر");
+        showError("حدث خطأ في الاتصال بالسيرفر.");
       } finally {
         btn.disabled = false;
-        btn.innerText = "توليد وإرسال كود OTP عبر تليجرام";
-      }
-    }
-
-    async function clearOtp() {
-      try {
-        const res = await fetch("/api/clear-otp", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ box_id: selectedBox })
-        });
-        const data = await res.json();
-        if (data.success) {
-          currentOtp = "";
-          if (countdownInterval) clearInterval(countdownInterval);
-          document.getElementById("resultCard").style.display = "none";
-          showToast(`تم إلغاء كود ${selectedBox}`);
-          await refreshStatus();
-        }
-      } catch (e) {
-        showToast("تعذر إلغاء الكود");
+        btn.textContent = "توليد وإرسال كود OTP عبر تليجرام";
       }
     }
 
     function copyOtp() {
       if (!currentOtp) return;
       navigator.clipboard?.writeText(currentOtp);
-      showToast(`تم نسخ الكود ${currentOtp}`);
+    }
+
+    async function cancelOtp() {
+      clearError();
+      try {
+        await fetch("/api/cancel-otp", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ box_id: selectedBox })
+        });
+        if (timerInterval) clearInterval(timerInterval);
+        document.getElementById("resultCard").style.display = "none";
+        currentOtp = null;
+        refreshStatus();
+      } catch (e) {
+        showError("تعذر إلغاء الكود.");
+      }
     }
 
     async function refreshStatus() {
       try {
         const res = await fetch("/api/status");
         const data = await res.json();
-        for (const [boxId, info] of Object.entries(data.boxes || {})) {
-          const pill = document.getElementById(`pill_${boxId}`);
-          const meta = document.getElementById(`meta_${boxId}`);
-          if (!pill || !meta) continue;
-          if (info.has_otp) {
-            pill.innerText = `نشط (${info.unlock_seconds}ث)`;
-            pill.className = "pill active-otp";
-            meta.innerText = `كود: ${info.otp_masked || "****"} • مدة الفتح ${info.unlock_seconds}ث`;
+        const now = Math.floor(Date.now() / 1000);
+
+        ["box_1", "box_2"].forEach((id) => {
+          const b = data[id];
+          const pill = document.getElementById(`pill-${id}`);
+          const meta = document.getElementById(`meta-${id}`);
+          const isActive = b && b.code && b.expires_at > now;
+
+          if (isActive) {
+            pill.textContent = `نشط (${b.duration_sec}ث)`;
+            pill.classList.add("active-pill");
+            meta.textContent = `كود: ****${String(b.code).slice(-1)} • مدة الفتح ${b.duration_sec}ث`;
           } else {
-            pill.innerText = "فارغ";
-            pill.className = "pill";
-            meta.innerText = `المعرف: ${boxId} • جاهز للاستقبال`;
+            pill.textContent = "فارغ";
+            pill.classList.remove("active-pill");
+            meta.textContent = `المعرف: ${id} • جاهز للاستقبال`;
           }
-        }
+        });
       } catch (e) {}
     }
 
     refreshStatus();
-    setInterval(refreshStatus, 4000);
+    setInterval(refreshStatus, 3000);
   </script>
 </body>
 </html>
 """
 
 
-@app.route("/telegram-webhook", methods=["POST"])
-def telegram_webhook():
-    data = request.get_json(silent=True) or {}
-    message = data.get("message") or data.get("edited_message") or {}
-    text = (message.get("text") or "").strip()
-    chat = message.get("chat") or {}
-    chat_id = chat.get("id")
-    first_name = (message.get("from") or {}).get("first_name") or "صديقي"
-
-    if chat_id and (text.startswith("/start") or text.lower() in ("id", "/id")):
-        reply = (
-            f"أهلاً {first_name} 👋\n"
-            "هذا هو رقم معرّف المحادثة الخاص بك (Chat ID):\n\n"
-            f"`{chat_id}`\n\n"
-            "انسخ الرقم وضعه في خانة معرّف تليجرام في صفحة الصندوق الذكي لاستلام رمز التحقق (OTP)."
-        )
-        url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
-        try:
-            requests.post(
-                url,
-                json={"chat_id": chat_id, "text": reply, "parse_mode": "Markdown"},
-                timeout=10,
-            )
-        except Exception as e:
-            print(f"[Webhook Reply Error] {e}")
-
-    return jsonify({"ok": True}), 200
+@app.route("/")
+def index():
+    return render_template_string(HTML_PAGE)
 
 
-@app.route("/", methods=["GET"])
-def home():
-    return render_template_string(HTML_PAGE, bot_username=TELEGRAM_BOT_USERNAME)
-
-
-@app.route("/api/status", methods=["GET"])
-def status():
+@app.route("/api/status")
+def api_status():
     now = time.time()
-    summary = {}
-    for box_id, info in boxes_db.items():
-        otp_val = info.get("otp")
-        valid = bool(otp_val) and now <= info.get("expires_at", 0)
-        summary[box_id] = {
-            "has_otp": valid,
-            "unlock_seconds": info.get("unlock_seconds", 5),
-            "otp_masked": f"{otp_val[:1]}***" if valid and otp_val else None,
-        }
-    return jsonify({"status": "online", "boxes": summary}), 200
-
-
-@app.route("/api/clear-otp", methods=["POST"])
-def clear_otp():
-    data = request.get_json(silent=True) or {}
-    box_id = normalize_box_id(data.get("box_id") or data.get("boxId") or data.get("box"))
-    if not box_id or box_id not in boxes_db:
-        return jsonify({"success": False, "message": "Unknown Box"}), 400
-
-    boxes_db[box_id]["otp"] = None
-    boxes_db[box_id]["expires_at"] = 0
-    return jsonify({"success": True, "box_id": box_id, "message": "OTP cleared"}), 200
+    for b in BOXES.values():
+        if b["code"] and now > b["expires_at"]:
+            b["code"] = None
+            b["expires_at"] = 0
+    return jsonify(BOXES)
 
 
 @app.route("/api/generate-otp", methods=["POST"])
-def generate_otp():
-    data = request.get_json(silent=True) or {}
-    box_id = normalize_box_id(data.get("box_id") or data.get("boxId") or data.get("box"))
-    if not box_id or box_id not in boxes_db:
-        return jsonify({"success": False, "valid": False, "message": "Unknown Box"}), 400
+def api_generate_otp():
+    payload = request.get_json(silent=True) or {}
+    box_id = payload.get("box_id", "box_1")
+    if box_id not in BOXES:
+        return jsonify({"ok": False, "error": "معرّف الصندوق غير صحيح."}), 400
 
-    raw_tg = data.get("telegram_chat_id") or data.get("chat_id") or data.get("username")
-    target_chat = format_telegram_target(raw_tg)
-    otp = str(data.get("otp") or random.randint(1000, 9999)).strip()
-    unlock_seconds = compute_unlock_seconds(data)
-    duration_label = data.get("duration_label") or f"{unlock_seconds} ثانية"
+    try:
+        duration_sec = int(payload.get("duration_sec", 10))
+    except (ValueError, TypeError):
+        duration_sec = 10
+    duration_sec = max(3, min(60, duration_sec))
 
-    ttl_seconds = int(data.get("ttl_seconds", 600))
-    boxes_db[box_id] = {
-        "otp": otp,
-        "expires_at": time.time() + ttl_seconds,
-        "recipient": target_chat,
-        "unlock_seconds": unlock_seconds,
-    }
+    chat_id = str(payload.get("chat_id", "")).strip()
+    if not chat_id or not chat_id.lstrip("-").isdigit():
+        return jsonify({
+            "ok": False,
+            "error": "يرجى إدخال رقم Chat ID صحيح الخاص بك من البوت قبل توليد الكود."
+        }), 400
 
-    telegram_sent, telegram_message = send_telegram_otp(
-        box_id, otp, duration_label, chat_id=target_chat
+    code = f"{random.randint(1000, 9999)}"
+    now = time.time()
+
+    BOXES[box_id]["code"] = code
+    BOXES[box_id]["duration_sec"] = duration_sec
+    BOXES[box_id]["expires_at"] = now + duration_sec
+
+    msg = (
+        f"🔐 <b>رمز التحقق للصندوق الذكي</b>\n"
+        f"📦 الصندوق: <code>{box_id}</code>\n"
+        f"🔑 الرمز: <b>{code}</b>\n"
+        f"⏱️ مدة بقاء القفل مفتوحاً: <b>{duration_sec} ثانية</b>\n"
+        f"⌨️ اكتب على لوحة المفاتيح: <code>{code}#</code>"
     )
+    sent, err = send_telegram_message(chat_id, msg)
+    if not sent:
+        BOXES[box_id]["code"] = None
+        BOXES[box_id]["expires_at"] = 0
+        return jsonify({"ok": False, "error": err}), 500
 
     return jsonify({
-        "success": True,
-        "valid": True,
+        "ok": True,
         "box_id": box_id,
-        "otp": otp,
-        "duration_sec": unlock_seconds,
-        "unlock_duration": unlock_seconds,
-        "expires_in": ttl_seconds,
-        "telegram_sent": telegram_sent,
-        "telegram_target": target_chat,
-        "telegram_message": telegram_message,
-        "message": f"OTP generated for {box_id}"
-    }), 200
+        "code": code,
+        "duration_sec": duration_sec,
+        "chat_id": chat_id
+    })
+
+
+@app.route("/api/cancel-otp", methods=["POST"])
+def api_cancel_otp():
+    payload = request.get_json(silent=True) or {}
+    box_id = payload.get("box_id", "box_1")
+    if box_id in BOXES:
+        BOXES[box_id]["code"] = None
+        BOXES[box_id]["expires_at"] = 0
+    return jsonify({"ok": True})
 
 
 @app.route("/api/verify-otp", methods=["POST"])
-def verify_otp():
-    data = request.get_json(silent=True) or {}
+def api_verify_otp():
+    payload = request.get_json(silent=True) or {}
+    box_id = payload.get("box_id", "box_1")
+    entered_code = str(payload.get("code", "")).strip()
+    now = time.time()
 
-    incoming_key = (
-        request.headers.get("X-API-Key")
-        or request.headers.get("Authorization", "").replace("Bearer ", "").strip()
-        or data.get("api_key")
-    )
-    if ESP_API_KEY and incoming_key and incoming_key != ESP_API_KEY:
-        return jsonify({"success": False, "valid": False, "message": "Unauthorized"}), 401
+    box = BOXES.get(box_id)
+    if not box:
+        return jsonify({"valid": False, "reason": "unknown_box"}), 404
 
-    raw_box = data.get("box_id") or data.get("boxId") or data.get("box")
-    box_id = normalize_box_id(raw_box)
-    otp = str(data.get("otp") or data.get("code") or "").strip()
+    if box["code"] and now <= box["expires_at"] and entered_code == box["code"]:
+        duration = box["duration_sec"]
+        box["code"] = None
+        box["expires_at"] = 0
+        return jsonify({"valid": True, "duration_sec": duration})
 
-    if not box_id or box_id not in boxes_db:
-        return jsonify({"success": False, "valid": False, "message": "Unknown Box"}), 400
+    if box["code"] and now > box["expires_at"]:
+        box["code"] = None
+        box["expires_at"] = 0
 
-    if not otp:
-        return jsonify({"success": False, "valid": False, "message": "OTP required"}), 400
+    return jsonify({"valid": False})
 
-    record = boxes_db[box_id]
-    if not record.get("otp") or record["otp"] != otp:
-        return jsonify({"success": False, "valid": False, "message": "Invalid OTP"}), 401
 
-    if time.time() > record.get("expires_at", 0):
-        boxes_db[box_id]["otp"] = None
-        return jsonify({"success": False, "valid": False, "message": "OTP Expired"}), 401
+@app.route("/telegram-webhook", methods=["POST"])
+def telegram_webhook():
+    update = request.get_json(silent=True) or {}
+    message = update.get("message") or update.get("edited_message") or {}
+    chat = message.get("chat") or {}
+    chat_id = chat.get("id")
+    text = (message.get("text") or "").strip()
 
-    unlock_seconds = int(record.get("unlock_seconds", 5))
-    boxes_db[box_id]["otp"] = None
-    boxes_db[box_id]["expires_at"] = 0
+    if chat_id and text.startswith("/start"):
+        reply = (
+            f"أهلاً بك في بوت <b>الصندوق الذكي لتسليم الطرود</b> 👋\n\n"
+            f"رقم معرّف حسابك (<b>Chat ID</b>) هو:\n"
+            f"<code>{chat_id}</code>\n\n"
+            f"انسخ هذا الرقم وضعه في خانة معرّف تليجرام في صفحة التحكم لتوليد واستلام رمز التحقق (OTP)."
+        )
+        send_telegram_message(str(chat_id), reply)
 
-    return jsonify({
-        "success": True,
-        "valid": True,
-        "box_id": box_id,
-        "duration_sec": unlock_seconds,
-        "unlock_duration": unlock_seconds,
-        "message": "Access Granted"
-    }), 200
+    return jsonify({"ok": True})
 
 
 if __name__ == "__main__":

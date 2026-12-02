@@ -678,7 +678,7 @@ def api_generate_otp():
     cleanup_expired_boxes(now)
 
     payload = request.get_json(silent=True) or {}
-    box_id = payload.get("box_id", "box_1")
+    box_id = str(payload.get("box_id", "box_1")).strip()
     if box_id not in BOXES:
         return jsonify({"ok": False, "error": "معرّف الصندوق غير صحيح."}), 400
 
@@ -734,34 +734,47 @@ def api_generate_otp():
 @app.route("/api/cancel-otp", methods=["POST"])
 def api_cancel_otp():
     payload = request.get_json(silent=True) or {}
-    box_id = payload.get("box_id", "box_1")
+    box_id = str(payload.get("box_id", "box_1")).strip()
     if box_id in BOXES:
         BOXES[box_id]["code"] = None
         BOXES[box_id]["expires_at"] = 0
     return jsonify({"ok": True})
 
 
-@app.route("/api/verify-otp", methods=["POST"])
+@app.route("/api/verify-otp", methods=["POST", "GET"])
 def api_verify_otp():
-    payload = request.get_json(silent=True) or {}
-    box_id = payload.get("box_id", "box_1")
-    entered_code = str(payload.get("code", "")).strip()
-    now = time.time()
+    if request.method == "GET":
+        box_id = str(request.args.get("box_id") or request.args.get("box") or "box_1").strip()
+        entered_code = str(request.args.get("code") or request.args.get("otp") or "").replace("#", "").strip()
+    else:
+        payload = request.get_json(silent=True)
+        if not isinstance(payload, dict):
+            payload = request.form.to_dict() if request.form else {}
+        box_id = str(payload.get("box_id") or payload.get("box") or "box_1").strip()
+        entered_code = str(payload.get("code") or payload.get("otp") or "").replace("#", "").strip()
 
+    now = time.time()
     box = BOXES.get(box_id)
     if not box:
+        print(f"[VERIFY] unknown box_id={box_id} code={entered_code}", flush=True)
         return jsonify({"valid": False, "reason": "unknown_box"}), 404
 
     if box["code"] and now <= box["expires_at"] and entered_code == box["code"]:
         duration = box["duration_sec"]
         box["code"] = None
         box["expires_at"] = 0
+        print(f"[VERIFY] VALID box_id={box_id} code={entered_code} duration_sec={duration}", flush=True)
         return jsonify({"valid": True, "duration_sec": duration})
 
-    if box["code"] and now > box["expires_at"]:
+    expired = bool(box["code"] and now > box["expires_at"])
+    if expired:
         box["code"] = None
         box["expires_at"] = 0
 
+    print(
+        f"[VERIFY] INVALID box_id={box_id} entered={entered_code} expected={box['code']} expired={expired}",
+        flush=True,
+    )
     return jsonify({"valid": False})
 
 

@@ -17,6 +17,14 @@ BOXES = {
 }
 
 
+def cleanup_expired_boxes(now: float | None = None) -> None:
+    current = time.time() if now is None else now
+    for b in BOXES.values():
+        if b["code"] and current > b["expires_at"]:
+            b["code"] = None
+            b["expires_at"] = 0
+
+
 def send_telegram_message(chat_id: str, text: str) -> tuple[bool, str]:
     if not BOT_TOKEN:
         return False, "لم يتم ضبط TELEGRAM_BOT_TOKEN في متغيرات البيئة."
@@ -123,11 +131,16 @@ HTML_PAGE = """<!DOCTYPE html>
       border-color: #38bdf8;
       background: rgba(14, 165, 233, 0.14);
     }
+    .box-option.locked {
+      border-color: rgba(245, 158, 11, 0.55);
+      background: rgba(120, 53, 15, 0.22);
+    }
     .box-header {
       display: flex;
       justify-content: space-between;
       align-items: center;
       margin-bottom: 6px;
+      gap: 6px;
     }
     .box-name { font-weight: 700; font-size: 1.05rem; }
     .pill {
@@ -136,12 +149,13 @@ HTML_PAGE = """<!DOCTYPE html>
       border-radius: 999px;
       background: rgba(148, 163, 184, 0.18);
       color: #cbd5e1;
+      white-space: nowrap;
     }
-    .pill.active-pill {
-      background: rgba(16, 185, 129, 0.2);
-      color: #34d399;
+    .pill.locked-pill {
+      background: rgba(245, 158, 11, 0.22);
+      color: #fbbf24;
     }
-    .box-meta { font-size: 0.83rem; color: #94a3b8; }
+    .box-meta { font-size: 0.83rem; color: #94a3b8; line-height: 1.5; }
     .duration-inline {
       font-size: 0.85rem;
       color: #94a3b8;
@@ -243,7 +257,11 @@ HTML_PAGE = """<!DOCTYPE html>
       font-weight: 700;
       cursor: pointer;
     }
-    .primary-btn:disabled { opacity: 0.6; cursor: not-allowed; }
+    .primary-btn.btn-locked {
+      background: linear-gradient(90deg, #92400e, #b45309);
+      cursor: not-allowed;
+    }
+    .primary-btn:disabled { opacity: 0.7; cursor: not-allowed; }
     .error-msg {
       margin-top: 12px;
       background: rgba(239, 68, 68, 0.14);
@@ -435,6 +453,7 @@ HTML_PAGE = """<!DOCTYPE html>
     let selectedDuration = 10;
     let currentOtp = null;
     let timerInterval = null;
+    let latestBoxesState = {};
 
     function showError(msg) {
       const el = document.getElementById("errorBox");
@@ -453,7 +472,29 @@ HTML_PAGE = """<!DOCTYPE html>
       document.getElementById("selectedBoxCode").textContent = boxId;
       document.getElementById("opt-box_1").classList.toggle("active", boxId === "box_1");
       document.getElementById("opt-box_2").classList.toggle("active", boxId === "box_2");
-      refreshStatus();
+      updateGenerateButtonForSelectedBox();
+    }
+
+    function getRemainingSec(boxObj, nowSec) {
+      if (!boxObj || !boxObj.code || !boxObj.expires_at) return 0;
+      return Math.max(0, Math.ceil(boxObj.expires_at - nowSec));
+    }
+
+    function updateGenerateButtonForSelectedBox() {
+      const btn = document.getElementById("generateBtn");
+      const nowSec = Date.now() / 1000;
+      const boxObj = latestBoxesState[selectedBox];
+      const rem = getRemainingSec(boxObj, nowSec);
+
+      if (rem > 0) {
+        btn.disabled = true;
+        btn.classList.add("btn-locked");
+        btn.textContent = `الصندوق محجوز حالياً (${rem} ث متبقية)`;
+      } else {
+        btn.disabled = false;
+        btn.classList.remove("btn-locked");
+        btn.textContent = "توليد وإرسال كود OTP عبر تليجرام";
+      }
     }
 
     function setDuration(val) {
@@ -497,6 +538,14 @@ HTML_PAGE = """<!DOCTYPE html>
 
     async function generateOtp() {
       clearError();
+      const nowSec = Date.now() / 1000;
+      const rem = getRemainingSec(latestBoxesState[selectedBox], nowSec);
+      if (rem > 0) {
+        showError(`هذا الصندوق محجوز حالياً ولا يمكن حجزه حتى انتهاء المدة المتبقية (${rem} ثانية).`);
+        updateGenerateButtonForSelectedBox();
+        return;
+      }
+
       const rawChatId = document.getElementById("chatIdInput").value.trim();
 
       if (!rawChatId) {
@@ -529,6 +578,7 @@ HTML_PAGE = """<!DOCTYPE html>
 
         if (!res.ok || !data.ok) {
           showError(data.error || "تعذر توليد الكود أو إرساله.");
+          refreshStatus();
           return;
         }
 
@@ -543,12 +593,10 @@ HTML_PAGE = """<!DOCTYPE html>
         document.getElementById("resultCard").style.display = "block";
 
         startSecondsTimer(data.duration_sec);
-        refreshStatus();
+        await refreshStatus();
       } catch (err) {
         showError("حدث خطأ في الاتصال بالسيرفر.");
-      } finally {
-        btn.disabled = false;
-        btn.textContent = "توليد وإرسال كود OTP عبر تليجرام";
+        updateGenerateButtonForSelectedBox();
       }
     }
 
@@ -568,7 +616,7 @@ HTML_PAGE = """<!DOCTYPE html>
         if (timerInterval) clearInterval(timerInterval);
         document.getElementById("resultCard").style.display = "none";
         currentOtp = null;
-        refreshStatus();
+        await refreshStatus();
       } catch (e) {
         showError("تعذر إلغاء الكود.");
       }
@@ -578,29 +626,35 @@ HTML_PAGE = """<!DOCTYPE html>
       try {
         const res = await fetch("/api/status");
         const data = await res.json();
-        const now = Math.floor(Date.now() / 1000);
+        latestBoxesState = data || {};
+        const now = Date.now() / 1000;
 
         ["box_1", "box_2"].forEach((id) => {
-          const b = data[id];
+          const b = latestBoxesState[id];
           const pill = document.getElementById(`pill-${id}`);
           const meta = document.getElementById(`meta-${id}`);
-          const isActive = b && b.code && b.expires_at > now;
+          const opt = document.getElementById(`opt-${id}`);
+          const rem = getRemainingSec(b, now);
 
-          if (isActive) {
-            pill.textContent = `نشط (${b.duration_sec}ث)`;
-            pill.classList.add("active-pill");
-            meta.textContent = `كود: ****${String(b.code).slice(-1)} • مدة الفتح ${b.duration_sec}ث`;
+          if (rem > 0) {
+            pill.textContent = `محجوز (${rem}ث)`;
+            pill.classList.add("locked-pill");
+            opt.classList.add("locked");
+            meta.textContent = `مشغول حالياً • متبقي ${rem} ثانية لانتهاء الحجز`;
           } else {
             pill.textContent = "فارغ";
-            pill.classList.remove("active-pill");
+            pill.classList.remove("locked-pill");
+            opt.classList.remove("locked");
             meta.textContent = `المعرف: ${id} • جاهز للاستقبال`;
           }
         });
+
+        updateGenerateButtonForSelectedBox();
       } catch (e) {}
     }
 
     refreshStatus();
-    setInterval(refreshStatus, 3000);
+    setInterval(refreshStatus, 1000);
   </script>
 </body>
 </html>
@@ -614,20 +668,27 @@ def index():
 
 @app.route("/api/status")
 def api_status():
-    now = time.time()
-    for b in BOXES.values():
-        if b["code"] and now > b["expires_at"]:
-            b["code"] = None
-            b["expires_at"] = 0
+    cleanup_expired_boxes()
     return jsonify(BOXES)
 
 
 @app.route("/api/generate-otp", methods=["POST"])
 def api_generate_otp():
+    now = time.time()
+    cleanup_expired_boxes(now)
+
     payload = request.get_json(silent=True) or {}
     box_id = payload.get("box_id", "box_1")
     if box_id not in BOXES:
         return jsonify({"ok": False, "error": "معرّف الصندوق غير صحيح."}), 400
+
+    active_box = BOXES[box_id]
+    if active_box["code"] and now <= active_box["expires_at"]:
+        remaining_sec = max(1, int(active_box["expires_at"] - now))
+        return jsonify({
+            "ok": False,
+            "error": f"هذا الصندوق محجوز حالياً ولا يمكن حجزه حتى انتهاء المدة المتبقية ({remaining_sec} ثانية)."
+        }), 409
 
     try:
         duration_sec = int(payload.get("duration_sec", 10))
@@ -643,7 +704,6 @@ def api_generate_otp():
         }), 400
 
     code = f"{random.randint(1000, 9999)}"
-    now = time.time()
 
     BOXES[box_id]["code"] = code
     BOXES[box_id]["duration_sec"] = duration_sec

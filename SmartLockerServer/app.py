@@ -12,8 +12,8 @@ BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
 DEFAULT_CHAT_ID = os.environ.get("TELEGRAM_DEFAULT_CHAT_ID", "").strip()
 
 BOXES = {
-    "box_1": {"label": "البوكس الأول", "code": None, "expires_at": 0, "duration_sec": 10},
-    "box_2": {"label": "البوكس الثاني", "code": None, "expires_at": 0, "duration_sec": 10},
+    "box_1": {"label": "البوكس الأول", "code": None, "expires_at": 0, "duration_min": 1},
+    "box_2": {"label": "البوكس الثاني", "code": None, "expires_at": 0, "duration_min": 1},
 }
 
 
@@ -384,20 +384,20 @@ HTML_PAGE = """<!DOCTYPE html>
       </div>
     </div>
 
-    <div class="section-title">2. يرجى تحديد المدة المناسبة لبقاء لفتح القفل</div>
-    <div class="duration-inline">يُرسل للـ ESP32 كـ <code>duration_sec</code></div>
+    <div class="section-title">2. حدد مدة صلاحية فتح القفل</div>
+    <div class="duration-inline">يبقى الكود والصندوق فعّالين طوال المدة المحددة بالدقائق</div>
 
     <div class="presets">
-      <button type="button" class="preset-btn" onclick="setDuration(5)">5 ث</button>
-      <button type="button" class="preset-btn active" onclick="setDuration(10)">10 ث</button>
-      <button type="button" class="preset-btn" onclick="setDuration(15)">15 ث</button>
-      <button type="button" class="preset-btn" onclick="setDuration(20)">20 ث</button>
-      <button type="button" class="preset-btn" onclick="setDuration(30)">30 ث</button>
+      <button type="button" class="preset-btn active" onclick="setDurationMin(1)">1 د</button>
+      <button type="button" class="preset-btn" onclick="setDurationMin(2)">2 د</button>
+      <button type="button" class="preset-btn" onclick="setDurationMin(3)">3 د</button>
+      <button type="button" class="preset-btn" onclick="setDurationMin(4)">4 د</button>
+      <button type="button" class="preset-btn" onclick="setDurationMin(5)">5 د</button>
     </div>
 
     <div class="slider-row">
-      <div class="slider-val" id="durationLabel">10 ث</div>
-      <input type="range" id="durationSlider" min="3" max="60" value="10" oninput="setDuration(this.value)" />
+      <div class="slider-val" id="durationLabel">1 د</div>
+      <input type="range" id="durationSlider" min="1" max="10" value="1" oninput="setDurationMin(this.value)" />
     </div>
 
     <div class="tg-box">
@@ -429,14 +429,14 @@ HTML_PAGE = """<!DOCTYPE html>
     <div class="result-card" id="resultCard">
       <div class="result-top">
         <span id="activeBoxLabel">مفعّل على: box_1</span>
-        <span class="timer-box" id="countdownTimer">المدة: 00:10</span>
+        <span class="timer-box" id="countdownTimer">المتبقي: 01:00</span>
       </div>
 
       <div class="otp-display" id="otpCodeText">----</div>
 
       <div class="keypad-box">
         <div class="keypad-cmd">على لوحة مفاتيح الصندوق اكتب: <span id="keypadHint">----#</span></div>
-        <div class="keypad-sub" id="keypadSubText">سيفتح القفل لمدة 10 ثوانٍ فور التحقق من السيرفر</div>
+        <div class="keypad-sub" id="keypadSubText">الكود صالح طوال فترة الاستئجار المحددة (1 دقيقة)</div>
       </div>
 
       <div class="tg-status" id="tgStatusText">✓ تم إرسال الكود عبر تليجرام</div>
@@ -450,7 +450,7 @@ HTML_PAGE = """<!DOCTYPE html>
 
   <script>
     let selectedBox = "box_1";
-    let selectedDuration = 10;
+    let selectedDurationMin = 1;
     let currentOtp = null;
     let timerInterval = null;
     let latestBoxesState = {};
@@ -480,6 +480,13 @@ HTML_PAGE = """<!DOCTYPE html>
       return Math.max(0, Math.ceil(boxObj.expires_at - nowSec));
     }
 
+    function formatSecondsMMSS(totalSec) {
+      const safeSec = Math.max(0, Math.floor(totalSec));
+      const mins = String(Math.floor(safeSec / 60)).padStart(2, "0");
+      const secs = String(safeSec % 60).padStart(2, "0");
+      return `${mins}:${secs}`;
+    }
+
     function updateGenerateButtonForSelectedBox() {
       const btn = document.getElementById("generateBtn");
       const nowSec = Date.now() / 1000;
@@ -489,7 +496,7 @@ HTML_PAGE = """<!DOCTYPE html>
       if (rem > 0) {
         btn.disabled = true;
         btn.classList.add("btn-locked");
-        btn.textContent = `الصندوق محجوز حالياً (${rem} ث متبقية)`;
+        btn.textContent = `الصندوق محجوز حالياً (${formatSecondsMMSS(rem)})`;
       } else {
         btn.disabled = false;
         btn.classList.remove("btn-locked");
@@ -497,31 +504,24 @@ HTML_PAGE = """<!DOCTYPE html>
       }
     }
 
-    function setDuration(val) {
-      const num = Math.max(3, Math.min(60, parseInt(val, 10) || 10));
-      selectedDuration = num;
-      document.getElementById("durationLabel").textContent = `${num} ث`;
+    function setDurationMin(val) {
+      const num = Math.max(1, Math.min(10, parseInt(val, 10) || 1));
+      selectedDurationMin = num;
+      document.getElementById("durationLabel").textContent = `${num} د`;
       document.getElementById("durationSlider").value = num;
 
       document.querySelectorAll(".preset-btn").forEach((btn) => {
-        const btnSec = parseInt(btn.textContent, 10);
-        btn.classList.toggle("active", btnSec === num);
+        const btnMin = parseInt(btn.textContent, 10);
+        btn.classList.toggle("active", btnMin === num);
       });
     }
 
-    function formatSecondsMMSS(totalSec) {
-      const safeSec = Math.max(0, Math.floor(totalSec));
-      const mins = String(Math.floor(safeSec / 60)).padStart(2, "0");
-      const secs = String(safeSec % 60).padStart(2, "0");
-      return `${mins}:${secs}`;
-    }
-
-    function startSecondsTimer(seconds) {
+    function startRentalTimer(totalSeconds) {
       if (timerInterval) clearInterval(timerInterval);
-      let remaining = Math.max(1, parseInt(seconds, 10) || 10);
+      let remaining = Math.max(1, parseInt(totalSeconds, 10) || 60);
 
       const updateText = () => {
-        document.getElementById("countdownTimer").textContent = `المدة: ${formatSecondsMMSS(remaining)}`;
+        document.getElementById("countdownTimer").textContent = `المتبقي: ${formatSecondsMMSS(remaining)}`;
       };
 
       updateText();
@@ -541,7 +541,7 @@ HTML_PAGE = """<!DOCTYPE html>
       const nowSec = Date.now() / 1000;
       const rem = getRemainingSec(latestBoxesState[selectedBox], nowSec);
       if (rem > 0) {
-        showError(`هذا الصندوق محجوز حالياً ولا يمكن حجزه حتى انتهاء المدة المتبقية (${rem} ثانية).`);
+        showError(`هذا الصندوق محجوز حالياً ولا يمكن حجزه حتى انتهاء المدة المتبقية (${formatSecondsMMSS(rem)}).`);
         updateGenerateButtonForSelectedBox();
         return;
       }
@@ -570,7 +570,8 @@ HTML_PAGE = """<!DOCTYPE html>
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
             box_id: selectedBox,
-            duration_sec: selectedDuration,
+            duration_min: selectedDurationMin,
+            duration_sec: selectedDurationMin * 60,
             chat_id: rawChatId
           })
         });
@@ -587,12 +588,12 @@ HTML_PAGE = """<!DOCTYPE html>
         document.getElementById("otpCodeText").textContent = data.code;
         document.getElementById("keypadHint").textContent = `${data.code}#`;
         document.getElementById("keypadSubText").textContent =
-          `سيفتح القفل لمدة ${data.duration_sec} ثوانٍ فور التحقق من السيرفر`;
+          `الكود صالح طوال فترة الاستئجار المحددة (${data.duration_min} دقيقة)`;
         document.getElementById("tgStatusText").textContent =
           `✓ تم إرسال الكود عبر تليجرام إلى: ${data.chat_id}`;
         document.getElementById("resultCard").style.display = "block";
 
-        startSecondsTimer(data.duration_sec);
+        startRentalTimer(data.duration_sec);
         await refreshStatus();
       } catch (err) {
         showError("حدث خطأ في الاتصال بالسيرفر.");
@@ -637,10 +638,10 @@ HTML_PAGE = """<!DOCTYPE html>
           const rem = getRemainingSec(b, now);
 
           if (rem > 0) {
-            pill.textContent = `محجوز (${rem}ث)`;
+            pill.textContent = `محجوز (${formatSecondsMMSS(rem)})`;
             pill.classList.add("locked-pill");
             opt.classList.add("locked");
-            meta.textContent = `مشغول حالياً • متبقي ${rem} ثانية لانتهاء الحجز`;
+            meta.textContent = `مشغول حالياً • متبقي ${formatSecondsMMSS(rem)} لانتهاء الصلاحية`;
           } else {
             pill.textContent = "فارغ";
             pill.classList.remove("locked-pill");
@@ -690,11 +691,20 @@ def api_generate_otp():
             "error": f"هذا الصندوق محجوز حالياً ولا يمكن حجزه حتى انتهاء المدة المتبقية ({remaining_sec} ثانية)."
         }), 409
 
-    try:
-        duration_sec = int(payload.get("duration_sec", 10))
-    except (ValueError, TypeError):
-        duration_sec = 10
-    duration_sec = max(3, min(60, duration_sec))
+    if "duration_min" in payload and payload.get("duration_min") is not None:
+        try:
+            duration_min = int(payload.get("duration_min", 1))
+        except (ValueError, TypeError):
+            duration_min = 1
+    else:
+        try:
+            raw_sec = int(payload.get("duration_sec", 60))
+            duration_min = max(1, round(raw_sec / 60))
+        except (ValueError, TypeError):
+            duration_min = 1
+
+    duration_min = max(1, min(10, duration_min))
+    duration_sec = duration_min * 60
 
     chat_id = str(payload.get("chat_id", "")).strip()
     if not chat_id or not chat_id.lstrip("-").isdigit():
@@ -706,14 +716,14 @@ def api_generate_otp():
     code = f"{random.randint(1000, 9999)}"
 
     BOXES[box_id]["code"] = code
-    BOXES[box_id]["duration_sec"] = duration_sec
+    BOXES[box_id]["duration_min"] = duration_min
     BOXES[box_id]["expires_at"] = now + duration_sec
 
     msg = (
         f"🔐 <b>رمز التحقق للصندوق الذكي</b>\n"
         f"📦 الصندوق: <code>{box_id}</code>\n"
         f"🔑 الرمز: <b>{code}</b>\n"
-        f"⏱️ مدة بقاء القفل مفتوحاً: <b>{duration_sec} ثانية</b>\n"
+        f"⏱️ مدة صلاحية الكود والحجز: <b>{duration_min} دقيقة</b>\n"
         f"⌨️ اكتب على لوحة المفاتيح: <code>{code}#</code>"
     )
     sent, err = send_telegram_message(chat_id, msg)
@@ -726,6 +736,7 @@ def api_generate_otp():
         "ok": True,
         "box_id": box_id,
         "code": code,
+        "duration_min": duration_min,
         "duration_sec": duration_sec,
         "chat_id": chat_id
     })
@@ -760,11 +771,16 @@ def api_verify_otp():
         return jsonify({"valid": False, "reason": "unknown_box"}), 404
 
     if box["code"] and now <= box["expires_at"] and entered_code == box["code"]:
-        duration = box["duration_sec"]
-        box["code"] = None
-        box["expires_at"] = 0
-        print(f"[VERIFY] VALID box_id={box_id} code={entered_code} duration_sec={duration}", flush=True)
-        return jsonify({"valid": True, "duration_sec": duration})
+        remaining_sec = max(1, int(box["expires_at"] - now))
+        print(
+            f"[VERIFY] VALID (rental stays active) box_id={box_id} code={entered_code} remaining_sec={remaining_sec}",
+            flush=True,
+        )
+        return jsonify({
+            "valid": True,
+            "duration_min": box["duration_min"],
+            "remaining_sec": remaining_sec
+        })
 
     expired = bool(box["code"] and now > box["expires_at"])
     if expired:
